@@ -1,0 +1,3 @@
+# Opzionale: il checker funziona con la sola libreria standard (gzip/deflate).
+# brotli abilita anche la compressione Brotli se il portale la usa.
+brotli

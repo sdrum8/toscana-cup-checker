@@ -1,0 +1,18 @@
+# Dati personali / stato locale
+.env
+notified.json
+notified.json.tmp
+cup-checker.log
+log*.txt
+
+# Lo stato usato da GitHub Actions e' versionato (solo date/orari/strutture,
+# nessun dato personale); quello locale nella root resta ignorato.
+!state/notified.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Editor
+.idea/

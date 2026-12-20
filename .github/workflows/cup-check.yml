@@ -1,0 +1,58 @@
+name: CUP Toscana Checker
+
+on:
+  schedule:
+    # Ogni 30 minuti (GitHub puo' ritardare di qualche minuto sotto carico: va bene).
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # per salvare state/notified.json nel repo
+  issues: write     # per aprire la issue di notifica quando si libera un posto
+
+concurrency:
+  group: cup-toscana-checker
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Controlla disponibilita CUP
+        env:
+          FISCAL_CODE: ${{ secrets.FISCAL_CODE }}
+          HEALTH_CARD_NUMBER: ${{ secrets.HEALTH_CARD_NUMBER }}
+          ELECTRONIC_PRESCRIPTION_NUMBER: ${{ secrets.ELECTRONIC_PRESCRIPTION_NUMBER }}
+          CUP_BOOKING_NUMBER: ${{ secrets.CUP_BOOKING_NUMBER }}
+          EARLIEST_DATE: ${{ vars.EARLIEST_DATE }}
+          EXTEND_AREA_LEVELS: ${{ vars.EXTEND_AREA_LEVELS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NOTIFY_DESKTOP: "0"
+          STATE_FILE: state/notified.json
+          LOG_FILE: cup-checker.log
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python main.py --once
+
+      - name: Salva stato notifiche
+        if: always()
+        run: |
+          if [ -f state/notified.json ] && [ -n "$(git status --porcelain -- state/notified.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state/notified.json
+            git commit -m "chore: aggiorna stato notifiche CUP [skip ci]"
+            git push
+          else
+            echo "Nessuna modifica a state/notified.json"
+          fi
