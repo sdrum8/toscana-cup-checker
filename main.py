@@ -59,7 +59,7 @@ def check_once(cfg):
 
     result = api.search_all_areas(cfg, prescription, cfg.extend_area_levels)
     available = result["appointments"]
-    areas_count = len(result["areas"])
+    areas_count = max(1, len(result["areas"]))
     current_details = api.appointment_details(current)
     when = f"{current_details['date']} {current_details['time']}".strip()
     earlier = api.filter_earlier(available, current, cfg.earliest_date)
@@ -71,17 +71,27 @@ def check_once(cfg):
 
     if not earlier:
         if available:
+            status = (
+                f"Nessun posto in anticipo rispetto al {when}: "
+                f"{len(available)} disponibilita' in altre date (aree controllate: {areas_count})."
+            )
             _info(
                 cfg,
                 f"nessun posto in anticipo rispetto al {when} "
                 f"({len(available)} disponibilita' in altre date; aree controllate: {areas_count}{more})",
             )
         else:
+            status = (
+                f"Nessun posto disponibile al momento. "
+                f"Appuntamento attuale: {when}. Aree controllate: {areas_count}."
+            )
             _info(
                 cfg,
                 f"nessun posto disponibile al momento "
                 f"(appuntamento attuale: {when}; aree controllate: {areas_count}{more})",
             )
+        if cfg.notify_every_check:
+            notify.send_status(cfg, status)
         return []
 
     notified = state.load_notified(cfg.state_file)
@@ -91,6 +101,12 @@ def check_once(cfg):
             cfg,
             f"{len(earlier)} posto/i in anticipo gia' notificati (nessuna nuova segnalazione)",
         )
+        if cfg.notify_every_check:
+            notify.send_status(
+                cfg,
+                f"{len(earlier)} posto/i in anticipo gia' segnalati (nessuna nuova segnalazione). "
+                f"Appuntamento attuale: {when}.",
+            )
         return []
 
     services = api.prescription_services(prescription)
@@ -135,8 +151,7 @@ def main(argv=None) -> int:
         return 2
 
     if "--test-notify" in args:
-        notify.notify_test(cfg)
-        return 0
+        return 0 if notify.notify_test(cfg) else 1
 
     if "--once" in args:
         try:
@@ -144,7 +159,7 @@ def main(argv=None) -> int:
             return 0
         except Exception as exc:
             text = _safe_error(cfg, exc)
-            print(f"error: {text}", file=sys.stderr, flush=True)
+            notify.notify_error(cfg, text, round(cfg.check_interval / 60))
             _append_log(cfg, f"[{datetime.now().isoformat(timespec='seconds')}] error: {text}")
             return 1
 

@@ -5,6 +5,11 @@ on:
     # Ogni 30 minuti (GitHub puo' ritardare di qualche minuto sotto carico: va bene).
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      test_notify:
+        description: "Solo test notifiche (Telegram + issue GitHub), senza controllare il CUP"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # per salvare state/notified.json nel repo
@@ -27,7 +32,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Controlla disponibilita CUP
+      - name: Controlla disponibilita CUP (o test notifiche)
         env:
           FISCAL_CODE: ${{ secrets.FISCAL_CODE }}
           HEALTH_CARD_NUMBER: ${{ secrets.HEALTH_CARD_NUMBER }}
@@ -37,12 +42,19 @@ jobs:
           EXTEND_AREA_LEVELS: ${{ vars.EXTEND_AREA_LEVELS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Feedback Telegram ad ogni controllo; metti la Variable NOTIFY_EVERY_CHECK=0 per disattivarlo.
+          NOTIFY_EVERY_CHECK: ${{ vars.NOTIFY_EVERY_CHECK || '1' }}
           NOTIFY_DESKTOP: "0"
           STATE_FILE: state/notified.json
           LOG_FILE: cup-checker.log
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: python main.py --once
+        run: |
+          if [ "${{ inputs.test_notify }}" = "true" ]; then
+            python main.py --test-notify
+          else
+            python main.py --once
+          fi
 
       - name: Salva stato notifiche
         if: always()

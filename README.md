@@ -71,6 +71,8 @@ spostamento (il portale mostra i posti liberi e fa partire il timer di riserva).
      tutta la regione; `0` = solo la tua area).
    - `EARLIEST_DATE`: data `YYYYMMDD`; ignora i posti precedenti a questa data.
    - `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`: notifica su Telegram (servono entrambi).
+   - `NOTIFY_EVERY_CHECK`: `1` manda un breve messaggio Telegram ad ogni controllo, anche senza
+     novità (default `0`; su GitHub Actions è attivo di default).
    - `NOTIFY_DESKTOP`: `1`/`0` per il toast di Windows (default `1` su Windows).
 
 3. Salva il file. **Non condividere `.env`** e non committarlo: è già in `.gitignore`. Lo script
@@ -178,8 +180,19 @@ Il primo run scrive nel log `nessun posto disponibile ...` (oppure notifica). Da
 solo ogni 30 minuti (`cron: "*/30 * * * *"`). Per cambiare frequenza modifica la riga `cron:` nel
 workflow (GitHub accetta minimo ogni 5 minuti; sotto i 30 minuti non è consigliato per il portale).
 
+Per un **test di feedback** delle notifiche senza aspettare un posto libero: **Actions → CUP
+Toscana Checker → Run workflow → spunta "Solo test notifiche (Telegram + issue GitHub)" → Run
+workflow**. Se il run è verde e ricevi il messaggio Telegram + la issue "Test notifiche CUP
+Toscana", i canali funzionano; se qualcosa non va il run diventa rosso e nel log compare
+`Telegram: invio non riuscito` o `GitHub: creazione issue di prova non riuscita`.
+
 ### Limiti di GitHub Actions
 
+- **Feedback ad ogni controllo**: su Actions `NOTIFY_EVERY_CHECK` è attivo di default, quindi ogni
+  30 minuti ricevi su Telegram un messaggio breve tipo `Nessun posto disponibile al momento.
+  Appuntamento attuale: ...; aree controllate: 3.` (se non ci sono novità). Quando si libera un
+  posto arriva l'avviso completo al posto del messaggio di stato. Per disattivare il feedback
+  imposta la Variable `NOTIFY_EVERY_CHECK` a `0`.
 - Il cron di GitHub può partire con qualche minuto di ritardo: irrilevante per questo uso.
 - I workflow schedulati girano solo sul branch di default (`main`) e vanno tenuti abilitati: dopo
   60 giorni senza attività sul repo GitHub può disattivarli (si riattivano dalla tab Actions).

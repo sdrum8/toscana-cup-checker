@@ -234,6 +234,16 @@ class ConfigTests(unittest.TestCase):
             }
         )
         self.assertEqual(cfg.extend_area_levels, 0)
+        self.assertFalse(cfg.notify_every_check)
+        cfg = load_config(
+            {
+                "FISCAL_CODE": CF,
+                "HEALTH_CARD_NUMBER": TS,
+                "ELECTRONIC_PRESCRIPTION_NUMBER": NRE,
+                "NOTIFY_EVERY_CHECK": "1",
+            }
+        )
+        self.assertTrue(cfg.notify_every_check)
 
     def test_load_env_bom_quotes_and_inline_comments(self):
         from cup_checker.config import load_env
@@ -628,6 +638,43 @@ class FlowTests(PortalTestCase):
         self.assertEqual(len(self.stub.availability_requests), 2)
         self.assertEqual(self.stub.availability_requests[1]["body"]["livelloSfogliamentoAree"], 7)
 
+    def test_notify_every_check_sends_telegram_status(self):
+        cfg = make_cfg(self.tmp.name, notify_every_check=True, telegram_bot_token="t", telegram_chat_id="c")
+        with patch.object(notify, "send_status") as status:
+            new_slots, calls = self.run_check(cfg)
+        self.assertEqual((new_slots, calls), ([], []))
+        status.assert_called_once()
+        msg = status.call_args[0][1]
+        self.assertIn("Nessun posto disponibile al momento", msg)
+        self.assertIn("10/03/2030", msg)
+        self.assertIn("Aree controllate: 1", msg)
+
+        # Disattivato di default: nessun messaggio di stato.
+        with patch.object(notify, "send_status") as status:
+            self.run_check()
+        status.assert_not_called()
+
+        # Se ci sono nuovi posti in anticipo parte l'avviso, non un doppio messaggio di stato.
+        self.stub.availability_response = {
+            "response": {
+                "listaAppuntamenti": {
+                    "appuntamento": [available_slot("20300201", "08:30", "111", "AMBULATORIO A")]
+                }
+            }
+        }
+        with patch.object(notify, "send_status") as status:
+            new_slots, calls = self.run_check(cfg)
+        self.assertEqual([api.slot_key(a) for a in new_slots], ["20300201|08:30|111"])
+        self.assertEqual(len(calls), 1)
+        status.assert_not_called()
+
+        # Posti gia' notificati: arriva il feedback di stato.
+        with patch.object(notify, "send_status") as status:
+            new_slots, calls = self.run_check(cfg)
+        self.assertEqual((new_slots, calls), ([], []))
+        status.assert_called_once()
+        self.assertIn("gia' segnalati", status.call_args[0][1])
+
     def test_error_sanitized(self):
         raw = json.dumps(
             {
@@ -762,6 +809,48 @@ class NotifyFormatTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertFalse(notify.create_github_issue(cfg, title, body))
         self.assertNotIn("SECRET", err.getvalue())
+
+    def test_send_status_escapes_and_requires_telegram(self):
+        cfg = make_cfg(tempfile.gettempdir(), telegram_bot_token="t", telegram_chat_id="c")
+        with patch.object(notify, "send_telegram", return_value=True) as tg:
+            self.assertTrue(notify.send_status(cfg, "ciao <b> & test"))
+        tg.assert_called_once()
+        text = tg.call_args[0][1]
+        self.assertIn("CUP Toscana – controllo eseguito", text)
+        self.assertIn("ciao &lt;b&gt; &amp; test", text)
+
+        cfg_no_tg = make_cfg(tempfile.gettempdir())
+        with patch.object(notify, "send_telegram") as tg:
+            self.assertFalse(notify.send_status(cfg_no_tg, "ciao"))
+        tg.assert_not_called()
+
+    def test_notify_test_reports_status(self):
+        cfg = make_cfg(
+            tempfile.gettempdir(),
+            telegram_bot_token="t",
+            telegram_chat_id="c",
+            github_token="g",
+            github_repository="me/repo",
+        )
+        with patch.object(notify, "send_telegram", return_value=True) as tg, \
+                patch.object(notify, "create_github_issue", return_value=True) as gh, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(notify.notify_test(cfg))
+        tg.assert_called_once()
+        gh.assert_called_once()
+        self.assertIn("Telegram: inviato", out.getvalue())
+        self.assertIn("GitHub: issue di prova creata", out.getvalue())
+
+        with patch.object(notify, "send_telegram", return_value=False), \
+                patch.object(notify, "create_github_issue", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(notify.notify_test(cfg))
+
+        cfg_console_only = make_cfg(tempfile.gettempdir())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(notify.notify_test(cfg_console_only))
+        self.assertIn("Telegram: non configurato", out.getvalue())
+        self.assertIn("GitHub: non configurato", out.getvalue())
 
     def test_notify_new_slots_creates_github_issue(self):
         cfg = make_cfg(

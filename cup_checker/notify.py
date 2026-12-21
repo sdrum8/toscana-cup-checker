@@ -221,6 +221,14 @@ def notify_new_slots(cfg, appointments, current: dict, services=()) -> str:
     return console_text
 
 
+def send_status(cfg, message: str) -> bool:
+    """Feedback breve su Telegram ad ogni controllo (anche senza novita')."""
+    if not (cfg.telegram_bot_token and cfg.telegram_chat_id):
+        return False
+    text = "✅ <b>CUP Toscana – controllo eseguito</b>\n\n" + html.escape(message)
+    return send_telegram(cfg, text)
+
+
 def notify_error(cfg, message: str, retry_minutes: int) -> None:
     text = redact(str(message))[:500]
     print(f"error: {text}", file=sys.stderr, flush=True)
@@ -237,15 +245,17 @@ def notify_error(cfg, message: str, retry_minutes: int) -> None:
         send_telegram(cfg, tg)
 
 
-def notify_test(cfg) -> None:
+def notify_test(cfg) -> bool:
     message = "Test notifiche CUP Toscana: funziona! Nessun controllo eseguito."
     print(message, flush=True)
+    ok = True
     if cfg.telegram_bot_token and cfg.telegram_chat_id:
-        ok = send_telegram(
+        sent = send_telegram(
             cfg,
             "✅ <b>Test notifiche CUP Toscana</b>\n\nFunziona! Nessun controllo è stato eseguito.",
         )
-        print("Telegram: inviato" if ok else "Telegram: invio non riuscito", flush=True)
+        print("Telegram: inviato" if sent else "Telegram: invio non riuscito", flush=True)
+        ok = ok and sent
     else:
         print("Telegram: non configurato", flush=True)
     if cfg.notify_desktop:
@@ -257,9 +267,19 @@ def notify_test(cfg) -> None:
     else:
         print("Notifica desktop: disattivata", flush=True)
     if cfg.github_token and cfg.github_repository:
+        created = create_github_issue(
+            cfg,
+            "Test notifiche CUP Toscana",
+            "✅ **Test notifiche GitHub: funziona!**\n\n"
+            "Nessun controllo è stato eseguito. Puoi chiudere questa issue.",
+        )
         print(
-            f"GitHub: configurato (repo {cfg.github_repository}); le issue si aprono solo per nuovi posti",
+            "GitHub: issue di prova creata"
+            if created
+            else "GitHub: creazione issue di prova non riuscita",
             flush=True,
         )
+        ok = ok and created
     else:
         print("GitHub: non configurato", flush=True)
+    return ok

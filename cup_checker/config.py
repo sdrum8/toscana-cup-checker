@@ -62,6 +62,7 @@ class Config:
     telegram_chat_id: str | None = field(default=None, repr=False)
     github_token: str | None = field(default=None, repr=False)
     github_repository: str | None = field(default=None, repr=False)
+    notify_every_check: bool = False
     notify_desktop: bool = False
     state_file: Path = ROOT / "notified.json"
     log_file: Path | None = ROOT / "cup-checker.log"
@@ -136,6 +137,7 @@ def load_config(env=None) -> Config:
         telegram_chat_id=chat_id,
         github_token=github_token,
         github_repository=github_repository,
+        notify_every_check=_truthy(env.get("NOTIFY_EVERY_CHECK"), False),
         notify_desktop=_truthy(env.get("NOTIFY_DESKTOP"), sys.platform == "win32"),
         state_file=_resolve_path(env.get("STATE_FILE"), ROOT / "notified.json"),
         log_file=_resolve_path(env.get("LOG_FILE"), ROOT / "cup-checker.log"),
