@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from cup_checker.api import appointment_details, http_json, redact, slot_key
 
@@ -230,6 +230,22 @@ def _sorted_details(appointments) -> list[dict]:
     return details
 
 
+def _last_sunday(year: int, month: int) -> datetime:
+    last = datetime(year, month + 1, 1) - timedelta(days=1) if month < 12 else datetime(year, 12, 31)
+    return last - timedelta(days=(last.weekday() + 1) % 7)
+
+
+def _rome_local(dt: datetime) -> datetime:
+    """Converte un datetime con fuso in ora italiana (CET/CEST), senza dipendenze esterne."""
+    if dt.tzinfo is None:
+        return dt
+    utc = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    start = _last_sunday(utc.year, 3).replace(hour=1)
+    end = _last_sunday(utc.year, 10).replace(hour=1)
+    offset = timedelta(hours=2) if start <= utc < end else timedelta(hours=1)
+    return utc + offset
+
+
 def _slot_place(d: dict) -> str:
     parts = []
     if d.get("facility"):
@@ -264,7 +280,9 @@ def format_status_report(
     checked_at: datetime | None = None,
 ) -> str:
     """Report Telegram: pallino verde se ci sono posti anticipabili, rosso altrimenti."""
-    checked = (checked_at or datetime.now()).strftime("%d/%m/%Y %H:%M")
+    if checked_at is None:
+        checked_at = datetime.now(timezone.utc)
+    checked = _rome_local(checked_at).strftime("%d/%m/%Y %H:%M")
     when = f"{current.get('date', '')} {current.get('time', '')}".strip() or "n/d"
     earlier_keys = {slot_key(a) for a in earlier or []}
     available_details = _sorted_details(available)

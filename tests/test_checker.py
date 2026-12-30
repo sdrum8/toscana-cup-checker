@@ -887,6 +887,24 @@ class NotifyFormatTests(unittest.TestCase):
         self.assertTrue(empty.startswith("🔴 CUP — nessun posto\n30/12/2026 21:27\n"))
         self.assertTrue(empty.endswith("Appuntamento attuale: 29/09/2027 11:32\n\nTrovate: 0"))
 
+        # Gli orari arrivano da GitHub Actions in UTC: il report deve mostrare l'ora italiana.
+        from datetime import timezone
+
+        winter = notify.format_status_report(
+            current=current,
+            available=[],
+            earlier=[],
+            checked_at=datetime(2026, 12, 30, 21, 27, tzinfo=timezone.utc),
+        )
+        self.assertTrue(winter.startswith("🔴 CUP — nessun posto\n30/12/2026 22:27\n"))
+        summer = notify.format_status_report(
+            current=current,
+            available=[],
+            earlier=[],
+            checked_at=datetime(2027, 7, 1, 21, 27, tzinfo=timezone.utc),
+        )
+        self.assertTrue(summer.startswith("🔴 CUP — nessun posto\n01/07/2027 23:27\n"))
+
     def test_send_telegram_redacts_token_in_error(self):
         cfg = make_cfg(tempfile.gettempdir(), telegram_bot_token="123:SECRET", telegram_chat_id="42")
         with patch.object(notify, "http_json", side_effect=RuntimeError("boom 123:SECRET")), \
