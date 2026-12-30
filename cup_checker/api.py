@@ -371,10 +371,15 @@ def search_all_areas(cfg, prescription, max_levels: int = 2) -> dict:
     livello successivo (`sfogliamentoAree.successiva.livello`) invia la ricerca estesa
     (tipo "S", `livelloSfogliamentoAree`) e ripete fino a `max_levels` volte o a fine livelli.
     """
-    page = search_availability_page(cfg, prescription)
+    # Come il portale: gli idPrestazione vengono azzerati gia' nella ricerca iniziale e la
+    # stessa prescrizione (con gli eventuali nuovi id copiati dalla risposta) viene poi
+    # usata per le estensioni. Mandare gli id originali alle estensioni fa perdere i posti.
+    working = copy.deepcopy(prescription)
+    for item in _prestazioni(working):
+        item["idPrestazione"] = None
+    page = search_availability_page(cfg, working)
     appointments = list(page["appointments"])
     areas = [page["area"]] if page["area"] else []
-    working = copy.deepcopy(prescription)
     update_prescription_ids(working, page["appointments"])
     level = page["next_level"]
     next_area = page["next_area"]

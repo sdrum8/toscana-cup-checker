@@ -8,8 +8,9 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 
-from cup_checker.api import appointment_details, http_json, redact
+from cup_checker.api import appointment_details, http_json, redact, slot_key
 
 BOOKING_URL = "https://prenota.sanita.toscana.it/"
 MAX_LISTED = 10  # tiene i messaggi Telegram sotto il limite di 4096 caratteri
@@ -195,7 +196,7 @@ def format_telegram_slots(details, hidden: int, current, services=()) -> str:
     return "\n".join(lines)
 
 
-def notify_new_slots(cfg, appointments, current: dict, services=()) -> str:
+def notify_new_slots(cfg, appointments, current: dict, services=(), report=None) -> str:
     details = [appointment_details(a) for a in appointments]
     details.sort(key=lambda d: (d["date_iso"], d["time"], d["facility"]))
     shown, hidden = details[:MAX_LISTED], max(0, len(details) - MAX_LISTED)
@@ -203,7 +204,9 @@ def notify_new_slots(cfg, appointments, current: dict, services=()) -> str:
     console_text = format_console_slots(shown, current, services)
     print(console_text, flush=True)
 
-    tg_text = format_telegram_slots(shown, hidden, current, services)
+    if report is None:
+        report = {"current": current, "available": appointments, "earlier": appointments}
+    tg_text = html.escape(format_status_report(**report))
     markup = {"inline_keyboard": [[{"text": "📅 Apri il portale CUP", "url": BOOKING_URL}]]}
     send_telegram(cfg, tg_text, markup)
 
@@ -221,12 +224,58 @@ def notify_new_slots(cfg, appointments, current: dict, services=()) -> str:
     return console_text
 
 
+def _sorted_details(appointments) -> list[dict]:
+    details = [appointment_details(a) for a in appointments or []]
+    details.sort(key=lambda d: (d["date_iso"], d["time"], d["facility"]))
+    return details
+
+
+def _slot_dates(details) -> list[str]:
+    lines = [f"• {d['date']} {d['time']}" for d in details[:MAX_LISTED]]
+    hidden = len(details) - MAX_LISTED
+    if hidden > 0:
+        lines.append(f"• … altri {hidden}")
+    return lines
+
+
+def format_status_report(
+    *,
+    current: dict,
+    available=(),
+    earlier=(),
+    checked_at: datetime | None = None,
+) -> str:
+    """Report Telegram: pallino verde se ci sono posti anticipabili, rosso altrimenti."""
+    checked = (checked_at or datetime.now()).strftime("%d/%m/%Y %H:%M")
+    when = f"{current.get('date', '')} {current.get('time', '')}".strip() or "n/d"
+    earlier_keys = {slot_key(a) for a in earlier or []}
+    available_details = _sorted_details(available)
+    earlier_details = _sorted_details(earlier)
+    later_details = _sorted_details(
+        [a for a in available or [] if slot_key(a) not in earlier_keys]
+    )
+
+    if earlier_details:
+        title = "🟢 CUP Toscana — posto in anticipo trovato"
+    elif available_details:
+        title = "🔴 CUP Toscana — nessun posto in anticipo"
+    else:
+        title = "🔴 CUP Toscana — nessun posto trovato"
+    lines = [title, checked, "", f"Appuntamento attuale: {when}", "", f"Trovate: {len(available_details)}"]
+    if earlier_details:
+        lines.append(f"Anticipabili ({len(earlier_details)}):")
+        lines += _slot_dates(earlier_details)
+    if later_details:
+        lines.append(f"Successive ({len(later_details)}):")
+        lines += _slot_dates(later_details)
+    return "\n".join(lines)
+
+
 def send_status(cfg, message: str) -> bool:
-    """Feedback breve su Telegram ad ogni controllo (anche senza novita')."""
+    """Feedback su Telegram ad ogni controllo (anche senza novita')."""
     if not (cfg.telegram_bot_token and cfg.telegram_chat_id):
         return False
-    text = "✅ <b>CUP Toscana – controllo eseguito</b>\n\n" + html.escape(message)
-    return send_telegram(cfg, text)
+    return send_telegram(cfg, html.escape(message))
 
 
 def notify_error(cfg, message: str, retry_minutes: int) -> None:

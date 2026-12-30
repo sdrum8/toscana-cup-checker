@@ -441,8 +441,16 @@ class FlowTests(PortalTestCase):
         cfg = cfg or self.cfg
         calls = []
 
-        def fake_notify(cfg_arg, appointments, current, services):
-            calls.append({"cfg": cfg_arg, "appointments": appointments, "current": current, "services": services})
+        def fake_notify(cfg_arg, appointments, current, services, report=None):
+            calls.append(
+                {
+                    "cfg": cfg_arg,
+                    "appointments": appointments,
+                    "current": current,
+                    "services": services,
+                    "report": report,
+                }
+            )
 
         with patch.object(notify, "notify_new_slots", side_effect=fake_notify), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -581,6 +589,11 @@ class FlowTests(PortalTestCase):
         for body in bodies[1:]:
             self.assertEqual(body["calcoloOrari"], "ORARI_PRIMO_ORARIO")
             self.assertEqual(body["calcoloAppuntamenti"], "APP_DISP_UNO_PER_STRUTTURA")
+            # Senza appuntamenti nella risposta iniziale, anche le estensioni vanno
+            # senza idPrestazione (gli id originali facevano tornare 0 posti).
+            self.assertIsNone(
+                body["listaPrescrizioni"]["prescrizione"][0]["listaPrestazioni"]["prestazione"][0]["idPrestazione"]
+            )
         self.assertEqual(
             state.load_notified(self.cfg.state_file, today="20300101"),
             {"20300201|08:30|111", "20300305|10:00|222"},
@@ -645,9 +658,9 @@ class FlowTests(PortalTestCase):
         self.assertEqual((new_slots, calls), ([], []))
         status.assert_called_once()
         msg = status.call_args[0][1]
-        self.assertIn("Nessun posto disponibile al momento", msg)
-        self.assertIn("10/03/2030", msg)
-        self.assertIn("Aree controllate: 1", msg)
+        self.assertIn("🔴 CUP Toscana — nessun posto trovato", msg)
+        self.assertIn("Appuntamento attuale: 10/03/2030 09:00", msg)
+        self.assertIn("Trovate: 0", msg)
 
         # Disattivato di default: nessun messaggio di stato.
         with patch.object(notify, "send_status") as status:
@@ -673,7 +686,78 @@ class FlowTests(PortalTestCase):
             new_slots, calls = self.run_check(cfg)
         self.assertEqual((new_slots, calls), ([], []))
         status.assert_called_once()
-        self.assertIn("gia' segnalati", status.call_args[0][1])
+        msg = status.call_args[0][1]
+        self.assertIn("🟢 CUP Toscana — posto in anticipo trovato", msg)
+        self.assertIn("Anticipabili (1):\n• 01/02/2030 08:30", msg)
+        self.assertNotIn("VIA PROVA 2", msg)
+
+    def test_status_report_red_when_only_later_slots(self):
+        later = available_slot("20300401", "11:33", "333", "BREATH TEST (PRIMO ACCESSO) NSL")
+        self.stub.availability_response = {
+            "response": {
+                "esito": [{"tipo": "WRN"}],
+                "listaAppuntamenti": {"appuntamento": [later]},
+            }
+        }
+        cfg = make_cfg(
+            self.tmp.name,
+            notify_every_check=True,
+            state_file=Path(self.tmp.name) / "notified_red.json",
+        )
+        with patch.object(notify, "send_status") as status:
+            new_slots, calls = self.run_check(cfg)
+        self.assertEqual((new_slots, calls), ([], []))
+        status.assert_called_once()
+        lines = status.call_args[0][1].splitlines()
+        self.assertEqual(lines[0], "🔴 CUP Toscana — nessun posto in anticipo")
+        self.assertEqual(
+            lines[2:],
+            [
+                "",
+                "Appuntamento attuale: 10/03/2030 09:00",
+                "",
+                "Trovate: 1",
+                "Successive (1):",
+                "• 01/04/2030 11:33",
+            ],
+        )
+
+    def test_status_report_green_with_earlier_already_notified(self):
+        earlier1 = available_slot("20270414", "09:15")
+        earlier2 = available_slot("20270628", "14:20")
+        later = available_slot("20300401", "11:33")
+        self.stub.availability_response = {
+            "response": {
+                "esito": [{"tipo": "WRN"}],
+                "listaAppuntamenti": {"appuntamento": [later, earlier2, earlier1]},
+            }
+        }
+        cfg = make_cfg(
+            self.tmp.name,
+            notify_every_check=True,
+            state_file=Path(self.tmp.name) / "notified_green.json",
+        )
+        state.save_notified(cfg.state_file, {api.slot_key(earlier1), api.slot_key(earlier2)})
+        with patch.object(notify, "send_status") as status:
+            new_slots, calls = self.run_check(cfg)
+        self.assertEqual((new_slots, calls), ([], []))
+        status.assert_called_once()
+        lines = status.call_args[0][1].splitlines()
+        self.assertEqual(lines[0], "🟢 CUP Toscana — posto in anticipo trovato")
+        self.assertEqual(
+            lines[2:],
+            [
+                "",
+                "Appuntamento attuale: 10/03/2030 09:00",
+                "",
+                "Trovate: 3",
+                "Anticipabili (2):",
+                "• 14/04/2027 09:15",
+                "• 28/06/2027 14:20",
+                "Successive (1):",
+                "• 01/04/2030 11:33",
+            ],
+        )
 
     def test_error_sanitized(self):
         raw = json.dumps(
@@ -755,6 +839,50 @@ class NotifyFormatTests(unittest.TestCase):
         tg_many = notify.format_telegram_slots(details, 5, current, [])
         self.assertIn("altri 5", tg_many)
 
+    def test_status_report_exact_template(self):
+        current = api.appointment_details(booked_appointment(day="20270929", time="11:32"))
+        earlier = [
+            available_slot("20270414", "09:15"),
+            available_slot("20270628", "14:20"),
+        ]
+        later = available_slot("20271229", "11:33")
+        checked_at = datetime(2026, 12, 30, 21, 27)
+        msg = notify.format_status_report(
+            current=current,
+            available=[later, *earlier],
+            earlier=earlier,
+            checked_at=checked_at,
+        )
+        self.assertEqual(
+            msg,
+            "\n".join(
+                [
+                    "🟢 CUP Toscana — posto in anticipo trovato",
+                    "30/12/2026 21:27",
+                    "",
+                    "Appuntamento attuale: 29/09/2027 11:32",
+                    "",
+                    "Trovate: 3",
+                    "Anticipabili (2):",
+                    "• 14/04/2027 09:15",
+                    "• 28/06/2027 14:20",
+                    "Successive (1):",
+                    "• 29/12/2027 11:33",
+                ]
+            ),
+        )
+
+        red = notify.format_status_report(
+            current=current, available=[later], earlier=[], checked_at=checked_at
+        )
+        self.assertTrue(red.startswith("🔴 CUP Toscana — nessun posto in anticipo\n30/12/2026 21:27\n"))
+        self.assertIn("Trovate: 1\nSuccessive (1):\n• 29/12/2027 11:33", red)
+        self.assertNotIn("Anticipabili", red)
+
+        empty = notify.format_status_report(current=current, available=[], earlier=[], checked_at=checked_at)
+        self.assertTrue(empty.startswith("🔴 CUP Toscana — nessun posto trovato\n30/12/2026 21:27\n"))
+        self.assertTrue(empty.endswith("Appuntamento attuale: 29/09/2027 11:32\n\nTrovate: 0"))
+
     def test_send_telegram_redacts_token_in_error(self):
         cfg = make_cfg(tempfile.gettempdir(), telegram_bot_token="123:SECRET", telegram_chat_id="42")
         with patch.object(notify, "http_json", side_effect=RuntimeError("boom 123:SECRET")), \
@@ -772,7 +900,8 @@ class NotifyFormatTests(unittest.TestCase):
             notify.notify_new_slots(cfg, [available_slot("20300201", "08:30")], current, ["VISITA CARDIOLOGICA"])
         self.assertIn("Posto libero in anticipo!", out.getvalue())
         args, _ = tg.call_args
-        self.assertIn("01/02/2030", args[1])
+        self.assertIn("🟢 CUP Toscana — posto in anticipo trovato", args[1])
+        self.assertIn("Anticipabili (1):\n• 01/02/2030 08:30", args[1])
         self.assertIn("inline_keyboard", args[2])
         toast.assert_called_once()
         self.assertIn("01/02/2030 08:30", toast.call_args[0][0])
@@ -816,8 +945,7 @@ class NotifyFormatTests(unittest.TestCase):
             self.assertTrue(notify.send_status(cfg, "ciao <b> & test"))
         tg.assert_called_once()
         text = tg.call_args[0][1]
-        self.assertIn("CUP Toscana – controllo eseguito", text)
-        self.assertIn("ciao &lt;b&gt; &amp; test", text)
+        self.assertEqual(text, "ciao &lt;b&gt; &amp; test")
 
         cfg_no_tg = make_cfg(tempfile.gettempdir())
         with patch.object(notify, "send_telegram") as tg:

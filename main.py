@@ -63,6 +63,8 @@ def check_once(cfg):
     current_details = api.appointment_details(current)
     when = f"{current_details['date']} {current_details['time']}".strip()
     earlier = api.filter_earlier(available, current, cfg.earliest_date)
+    services = api.prescription_services(prescription)
+    report = dict(current=current_details, available=available, earlier=earlier)
     more = (
         f"; altri livelli di ricerca disponibili (alza EXTEND_AREA_LEVELS, ora {cfg.extend_area_levels})"
         if result["next_level"] is not None
@@ -71,27 +73,19 @@ def check_once(cfg):
 
     if not earlier:
         if available:
-            status = (
-                f"Nessun posto in anticipo rispetto al {when}: "
-                f"{len(available)} disponibilita' in altre date (aree controllate: {areas_count})."
-            )
             _info(
                 cfg,
                 f"nessun posto in anticipo rispetto al {when} "
                 f"({len(available)} disponibilita' in altre date; aree controllate: {areas_count}{more})",
             )
         else:
-            status = (
-                f"Nessun posto disponibile al momento. "
-                f"Appuntamento attuale: {when}. Aree controllate: {areas_count}."
-            )
             _info(
                 cfg,
                 f"nessun posto disponibile al momento "
                 f"(appuntamento attuale: {when}; aree controllate: {areas_count}{more})",
             )
         if cfg.notify_every_check:
-            notify.send_status(cfg, status)
+            notify.send_status(cfg, notify.format_status_report(**report))
         return []
 
     notified = state.load_notified(cfg.state_file)
@@ -102,15 +96,10 @@ def check_once(cfg):
             f"{len(earlier)} posto/i in anticipo gia' notificati (nessuna nuova segnalazione)",
         )
         if cfg.notify_every_check:
-            notify.send_status(
-                cfg,
-                f"{len(earlier)} posto/i in anticipo gia' segnalati (nessuna nuova segnalazione). "
-                f"Appuntamento attuale: {when}.",
-            )
+            notify.send_status(cfg, notify.format_status_report(**report))
         return []
 
-    services = api.prescription_services(prescription)
-    plain = notify.notify_new_slots(cfg, new_slots, current_details, services)
+    plain = notify.notify_new_slots(cfg, new_slots, current_details, services, report=report)
     _append_log(
         cfg,
         f"[{datetime.now().isoformat(timespec='seconds')}] notificati {len(new_slots)} nuovi posti in anticipo",
