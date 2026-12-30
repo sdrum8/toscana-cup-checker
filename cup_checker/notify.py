@@ -230,8 +230,26 @@ def _sorted_details(appointments) -> list[dict]:
     return details
 
 
-def _slot_dates(details) -> list[str]:
-    lines = [f"• {d['date']} {d['time']}" for d in details[:MAX_LISTED]]
+def _slot_place(d: dict) -> str:
+    parts = []
+    if d.get("facility"):
+        parts.append(d["facility"])
+    address = d.get("address") or ""
+    if address:
+        city = address.rsplit(",", 1)[-1].strip() if "," in address else address.strip()
+        if city:
+            parts.append(city)
+    return ", ".join(parts)
+
+
+def _slot_lines(details) -> list[str]:
+    lines = []
+    for d in details[:MAX_LISTED]:
+        line = f"• {d['date']} {d['time']}".rstrip()
+        place = _slot_place(d)
+        if place:
+            line += f" — {place}"
+        lines.append(line)
     hidden = len(details) - MAX_LISTED
     if hidden > 0:
         lines.append(f"• … altri {hidden}")
@@ -256,18 +274,18 @@ def format_status_report(
     )
 
     if earlier_details:
-        title = "🟢 CUP Toscana — posto in anticipo trovato"
+        title = "🟢 CUP — anticipo trovato"
     elif available_details:
-        title = "🔴 CUP Toscana — nessun posto in anticipo"
+        title = "🔴 CUP — nessun anticipo"
     else:
-        title = "🔴 CUP Toscana — nessun posto trovato"
+        title = "🔴 CUP — nessun posto"
     lines = [title, checked, "", f"Appuntamento attuale: {when}", "", f"Trovate: {len(available_details)}"]
     if earlier_details:
         lines.append(f"Anticipabili ({len(earlier_details)}):")
-        lines += _slot_dates(earlier_details)
+        lines += _slot_lines(earlier_details)
     if later_details:
         lines.append(f"Successive ({len(later_details)}):")
-        lines += _slot_dates(later_details)
+        lines += _slot_lines(later_details)
     return "\n".join(lines)
 
 

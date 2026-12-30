@@ -658,7 +658,7 @@ class FlowTests(PortalTestCase):
         self.assertEqual((new_slots, calls), ([], []))
         status.assert_called_once()
         msg = status.call_args[0][1]
-        self.assertIn("🔴 CUP Toscana — nessun posto trovato", msg)
+        self.assertIn("🔴 CUP — nessun posto", msg)
         self.assertIn("Appuntamento attuale: 10/03/2030 09:00", msg)
         self.assertIn("Trovate: 0", msg)
 
@@ -687,8 +687,8 @@ class FlowTests(PortalTestCase):
         self.assertEqual((new_slots, calls), ([], []))
         status.assert_called_once()
         msg = status.call_args[0][1]
-        self.assertIn("🟢 CUP Toscana — posto in anticipo trovato", msg)
-        self.assertIn("Anticipabili (1):\n• 01/02/2030 08:30", msg)
+        self.assertIn("🟢 CUP — anticipo trovato", msg)
+        self.assertIn("Anticipabili (1):\n• 01/02/2030 08:30 — AMBULATORIO A, Prato (PO)", msg)
         self.assertNotIn("VIA PROVA 2", msg)
 
     def test_status_report_red_when_only_later_slots(self):
@@ -709,7 +709,7 @@ class FlowTests(PortalTestCase):
         self.assertEqual((new_slots, calls), ([], []))
         status.assert_called_once()
         lines = status.call_args[0][1].splitlines()
-        self.assertEqual(lines[0], "🔴 CUP Toscana — nessun posto in anticipo")
+        self.assertEqual(lines[0], "🔴 CUP — nessun anticipo")
         self.assertEqual(
             lines[2:],
             [
@@ -718,7 +718,7 @@ class FlowTests(PortalTestCase):
                 "",
                 "Trovate: 1",
                 "Successive (1):",
-                "• 01/04/2030 11:33",
+                "• 01/04/2030 11:33 — BREATH TEST (PRIMO ACCESSO) NSL, Prato (PO)",
             ],
         )
 
@@ -743,7 +743,7 @@ class FlowTests(PortalTestCase):
         self.assertEqual((new_slots, calls), ([], []))
         status.assert_called_once()
         lines = status.call_args[0][1].splitlines()
-        self.assertEqual(lines[0], "🟢 CUP Toscana — posto in anticipo trovato")
+        self.assertEqual(lines[0], "🟢 CUP — anticipo trovato")
         self.assertEqual(
             lines[2:],
             [
@@ -752,10 +752,10 @@ class FlowTests(PortalTestCase):
                 "",
                 "Trovate: 3",
                 "Anticipabili (2):",
-                "• 14/04/2027 09:15",
-                "• 28/06/2027 14:20",
+                "• 14/04/2027 09:15 — AMBULATORIO DI PROVA, Prato (PO)",
+                "• 28/06/2027 14:20 — AMBULATORIO DI PROVA, Prato (PO)",
                 "Successive (1):",
-                "• 01/04/2030 11:33",
+                "• 01/04/2030 11:33 — AMBULATORIO DI PROVA, Prato (PO)",
             ],
         )
 
@@ -857,17 +857,17 @@ class NotifyFormatTests(unittest.TestCase):
             msg,
             "\n".join(
                 [
-                    "🟢 CUP Toscana — posto in anticipo trovato",
+                    "🟢 CUP — anticipo trovato",
                     "30/12/2026 21:27",
                     "",
                     "Appuntamento attuale: 29/09/2027 11:32",
                     "",
                     "Trovate: 3",
                     "Anticipabili (2):",
-                    "• 14/04/2027 09:15",
-                    "• 28/06/2027 14:20",
+                    "• 14/04/2027 09:15 — AMBULATORIO DI PROVA, Prato (PO)",
+                    "• 28/06/2027 14:20 — AMBULATORIO DI PROVA, Prato (PO)",
                     "Successive (1):",
-                    "• 29/12/2027 11:33",
+                    "• 29/12/2027 11:33 — AMBULATORIO DI PROVA, Prato (PO)",
                 ]
             ),
         )
@@ -875,12 +875,16 @@ class NotifyFormatTests(unittest.TestCase):
         red = notify.format_status_report(
             current=current, available=[later], earlier=[], checked_at=checked_at
         )
-        self.assertTrue(red.startswith("🔴 CUP Toscana — nessun posto in anticipo\n30/12/2026 21:27\n"))
-        self.assertIn("Trovate: 1\nSuccessive (1):\n• 29/12/2027 11:33", red)
+        self.assertTrue(red.startswith("🔴 CUP — nessun anticipo\n30/12/2026 21:27\n"))
+        self.assertIn(
+            "Trovate: 1\nSuccessive (1):\n"
+            "• 29/12/2027 11:33 — AMBULATORIO DI PROVA, Prato (PO)",
+            red,
+        )
         self.assertNotIn("Anticipabili", red)
 
         empty = notify.format_status_report(current=current, available=[], earlier=[], checked_at=checked_at)
-        self.assertTrue(empty.startswith("🔴 CUP Toscana — nessun posto trovato\n30/12/2026 21:27\n"))
+        self.assertTrue(empty.startswith("🔴 CUP — nessun posto\n30/12/2026 21:27\n"))
         self.assertTrue(empty.endswith("Appuntamento attuale: 29/09/2027 11:32\n\nTrovate: 0"))
 
     def test_send_telegram_redacts_token_in_error(self):
@@ -900,8 +904,10 @@ class NotifyFormatTests(unittest.TestCase):
             notify.notify_new_slots(cfg, [available_slot("20300201", "08:30")], current, ["VISITA CARDIOLOGICA"])
         self.assertIn("Posto libero in anticipo!", out.getvalue())
         args, _ = tg.call_args
-        self.assertIn("🟢 CUP Toscana — posto in anticipo trovato", args[1])
-        self.assertIn("Anticipabili (1):\n• 01/02/2030 08:30", args[1])
+        self.assertIn("🟢 CUP — anticipo trovato", args[1])
+        self.assertIn(
+            "Anticipabili (1):\n• 01/02/2030 08:30 — AMBULATORIO DI PROVA, Prato (PO)", args[1]
+        )
         self.assertIn("inline_keyboard", args[2])
         toast.assert_called_once()
         self.assertIn("01/02/2030 08:30", toast.call_args[0][0])
