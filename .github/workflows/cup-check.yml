@@ -1,9 +1,6 @@
 name: CUP Toscana Checker
 
 on:
-  schedule:
-    # Ogni 30 minuti (GitHub puo' ritardare di qualche minuto sotto carico: va bene).
-    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       test_notify:
@@ -12,7 +9,7 @@ on:
         default: false
 
 permissions:
-  contents: write   # per salvare state/notified.json nel repo
+  contents: write   # per salvare state/notified.json e state/events.jsonl nel repo
   issues: write     # per aprire la issue di notifica quando si libera un posto
 
 concurrency:
@@ -22,7 +19,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,10 +39,13 @@ jobs:
           EXTEND_AREA_LEVELS: ${{ vars.EXTEND_AREA_LEVELS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # Feedback Telegram ad ogni controllo; metti la Variable NOTIFY_EVERY_CHECK=0 per disattivarlo.
-          NOTIFY_EVERY_CHECK: ${{ vars.NOTIFY_EVERY_CHECK || '1' }}
+          # Feedback Telegram ad ogni controllo: disattivato di default (metti la Variable a 1 per riattivarlo).
+          NOTIFY_EVERY_CHECK: ${{ vars.NOTIFY_EVERY_CHECK || '0' }}
+          # Creazione issue GitHub: disattivala con 0 se vuoi i dettagli solo su Telegram.
+          CREATE_GITHUB_ISSUES: ${{ vars.CREATE_GITHUB_ISSUES || '1' }}
           NOTIFY_DESKTOP: "0"
           STATE_FILE: state/notified.json
+          EVENTS_FILE: state/events.jsonl
           LOG_FILE: cup-checker.log
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -56,15 +56,26 @@ jobs:
             python main.py --once
           fi
 
-      - name: Salva stato notifiche
+      - name: Salva stato e registro eventi
         if: always()
         run: |
-          if [ -f state/notified.json ] && [ -n "$(git status --porcelain -- state/notified.json)" ]; then
+          changed=0
+          for f in state/notified.json state/events.jsonl; do
+            if [ -f "$f" ] && [ -n "$(git status --porcelain -- "$f")" ]; then
+              changed=1
+            fi
+          done
+          if [ "$changed" = "1" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add state/notified.json
+            for f in state/notified.json state/events.jsonl; do
+              if [ -f "$f" ]; then
+                git add "$f"
+              fi
+            done
             git commit -m "chore: aggiorna stato notifiche CUP [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME:-main}"
             git push
           else
-            echo "Nessuna modifica a state/notified.json"
+            echo "Nessuna modifica a state/notified.json o state/events.jsonl"
           fi

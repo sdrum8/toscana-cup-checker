@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -413,6 +413,37 @@ class PureFunctionTests(unittest.TestCase):
         with self.assertRaises(api.PortalError):
             api.find_active_booking([prescription_fixture([booked_appointment(state_name="DISDETTO")])], today="20300201")
 
+    def test_http_json_content_type_only_with_payload_and_short_timeout(self):
+        captured = []
+
+        class DummyResponse:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        def fake_urlopen(req, timeout=None):
+            captured.append((req, timeout))
+            return DummyResponse()
+
+        with patch.object(api.urllib.request, "urlopen", side_effect=fake_urlopen):
+            api.http_json("http://example.invalid/get", headers={"Accept": "*/*"})
+            api.http_json("http://example.invalid/post", {"a": 1}, headers={"Accept": "*/*"})
+        get_req, get_timeout = captured[0]
+        post_req, post_timeout = captured[1]
+        self.assertEqual((get_timeout, post_timeout), (20, 20))
+        self.assertIsNone(get_req.get_header("Content-type"))
+        self.assertEqual(post_req.get_header("Content-type"), "application/json")
+
+    def test_redact_is_case_insensitive(self):
+        self.assertEqual(api.redact("valore AbCd1234 e abcd1234", ("AbCd1234",)), "valore *** e ***")
+
     def test_next_sleep_bounds(self):
         now_midday = datetime(2026, 11, 12, 15, 0)
         for _ in range(100):
@@ -432,12 +463,79 @@ class StateTests(unittest.TestCase):
             self.assertEqual(state.load_notified(path, today="20260201"), set())
             state.save_notified(path, {"20260201|08:30|1", "20250101|09:00|2"})
             self.assertEqual(state.load_notified(path, today="20260201"), {"20260201|08:30|1"})
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("20260201|08:30|1", saved)
+            self.assertIsInstance(saved["20260201|08:30|1"], str)
             path.write_text("not json", encoding="utf-8")
             self.assertEqual(state.load_notified(path, today="20260201"), set())
 
+    def test_state_timestamps_expire_after_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notified.json"
+            now = datetime(2026, 12, 31, 12, 0)
+            fresh = (now - timedelta(hours=6)).isoformat(timespec="seconds")
+            expired = (now - timedelta(hours=state.NOTIFIED_TTL_HOURS + 1)).isoformat(timespec="seconds")
+            path.write_text(
+                json.dumps(
+                    {
+                        "20300101|08:30|1": fresh,
+                        "20300102|09:00|2": expired,
+                        "20260101|10:00|3": fresh,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                state.load_notified(path, today="20261231", now=now),
+                {"20300101|08:30|1"},
+            )
+            # Un posto ri-notificato dopo la scadenza riceve un timestamp nuovo.
+            state.save_notified(path, {"20300102|09:00|2"}, now=now)
+            self.assertEqual(
+                state.load_notified(path, today="20261231", now=now),
+                {"20300102|09:00|2"},
+            )
+
+    def test_state_accepts_legacy_list_and_preserves_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notified.json"
+            path.write_text(json.dumps(["20300101|08:30|1", "bad"]), encoding="utf-8")
+            self.assertEqual(state.load_notified(path, today="20261231"), {"20300101|08:30|1"})
+            state.save_last_error(path, "errore di prova")
+            self.assertEqual(state.load_last_error(path), "errore di prova")
+            state.save_notified(path, {"20300102|09:00|2"})
+            self.assertEqual(state.load_last_error(path), "errore di prova")
+            self.assertEqual(state.load_notified(path, today="20261231"), {"20300102|09:00|2"})
+            state.clear_last_error(path)
+            self.assertIsNone(state.load_last_error(path))
+
+    def test_slot_events_only_log_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            now = datetime(2026, 12, 31, 9, 0)
+            slot_a = {"date": "20300201", "time": "08:30"}
+            slot_b = {"date": "20300305", "time": "10:00"}
+            self.assertEqual(state.record_slot_events(path, {"20300201|08:30|1": slot_a}, now=now), 1)
+            self.assertEqual(state.record_slot_events(path, {"20300201|08:30|1": slot_a}, now=now), 0)
+            self.assertEqual(
+                state.record_slot_events(
+                    path, {"20300305|10:00|2": slot_b}, now=now + timedelta(minutes=5)
+                ),
+                2,
+            )
+            lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                [(e["event"], e["slot"]) for e in lines],
+                [
+                    ("appeared", "20300201|08:30|1"),
+                    ("appeared", "20300305|10:00|2"),
+                    ("disappeared", "20300201|08:30|1"),
+                ],
+            )
+
 
 class FlowTests(PortalTestCase):
-    def run_check(self, cfg=None):
+    def run_check(self, cfg=None, deliver=True):
         cfg = cfg or self.cfg
         calls = []
 
@@ -451,6 +549,7 @@ class FlowTests(PortalTestCase):
                     "report": report,
                 }
             )
+            return "notifica di prova", deliver
 
         with patch.object(notify, "notify_new_slots", side_effect=fake_notify), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -599,6 +698,28 @@ class FlowTests(PortalTestCase):
             {"20300201|08:30|111", "20300305|10:00|222"},
         )
 
+    def test_failed_notification_does_not_mark_slot_notified(self):
+        self.stub.availability_response = {
+            "response": {
+                "esito": [{"tipo": "WRN"}],
+                "listaAppuntamenti": {
+                    "appuntamento": [available_slot("20300201", "08:30", "111")]
+                },
+            }
+        }
+        new_slots, calls = self.run_check(deliver=False)
+        self.assertEqual((new_slots, len(calls)), ([], 1))
+        self.assertFalse(self.cfg.state_file.exists())
+
+        # Al giro successivo, con invio riuscito, lo slot viene notificato e salvato.
+        new_slots, calls = self.run_check(deliver=True)
+        self.assertEqual([api.slot_key(a) for a in new_slots], ["20300201|08:30|111"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            state.load_notified(self.cfg.state_file, today="20260101"),
+            {"20300201|08:30|111"},
+        )
+
     def test_extension_ids_updated_from_initial_response(self):
         # Il portale, dopo la ricerca iniziale, copia idPrestazione dagli appuntamenti restituiti.
         first_later = available_slot("20300401", "09:00", "111")
@@ -616,6 +737,25 @@ class FlowTests(PortalTestCase):
         self.assertEqual(
             bodies[1]["listaPrescrizioni"]["prescrizione"][0]["listaPrestazioni"]["prestazione"][0]["idPrestazione"],
             "ID-DALLA-RISPOSTA",
+        )
+
+    def test_extension_ids_updated_inside_extension_loop(self):
+        first_later = available_slot("20300401", "09:00", "111")
+        second_later = available_slot("20300402", "09:00", "222")
+        second_later["listaPrestazioni"] = {
+            "prestazione": [{"codicePrestazione": "89.01", "idPrestazione": "ID-LIVELLO-1"}]
+        }
+        self.stub.availability_responses = [
+            self.search_page([first_later], (0, "Area A"), (1, "Area B")),
+            self.search_page([second_later], (1, "Area B"), (2, "Area C")),
+            self.search_page([], (2, "Area C"), None),
+        ]
+        self.run_check()
+        bodies = [r["body"] for r in self.stub.availability_requests]
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(
+            bodies[2]["listaPrescrizioni"]["prescrizione"][0]["listaPrestazioni"]["prestazione"][0]["idPrestazione"],
+            "ID-LIVELLO-1",
         )
 
     def test_extension_respects_limit_and_stops_on_loop_or_end(self):
@@ -818,6 +958,32 @@ class FlowTests(PortalTestCase):
             self.assertEqual(app_main.main(["--once"]), 0)
             self.assertFalse(mocked_notify.called)
 
+    def test_once_error_is_deduplicated_and_cleared_on_success(self):
+        state_path = Path(self.tmp.name) / "notified_error.json"
+        log_path = Path(self.tmp.name) / "checker_error.log"
+        fake_env = {
+            "FISCAL_CODE": CF,
+            "HEALTH_CARD_NUMBER": TS,
+            "ELECTRONIC_PRESCRIPTION_NUMBER": NRE,
+            "NOTIFY_DESKTOP": "0",
+            "STATE_FILE": str(state_path),
+            "LOG_FILE": str(log_path),
+        }
+        with patch.dict("os.environ", fake_env, clear=True), \
+                patch.object(app_main, "load_env"), \
+                patch.object(app_main, "check_once", side_effect=RuntimeError("portale in manutenzione")), \
+                patch.object(notify, "notify_error") as mocked_error, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(app_main.main(["--once"]), 1)
+            self.assertEqual(app_main.main(["--once"]), 1)
+            self.assertEqual(mocked_error.call_count, 1)
+            self.assertIsNone(mocked_error.call_args[0][2])
+            self.assertIn("portale in manutenzione", state.load_last_error(state_path))
+
+            with patch.object(app_main, "check_once", return_value=[]):
+                self.assertEqual(app_main.main(["--once"]), 0)
+            self.assertIsNone(state.load_last_error(state_path))
+
 
 class NotifyFormatTests(unittest.TestCase):
     def test_messages(self):
@@ -917,18 +1083,78 @@ class NotifyFormatTests(unittest.TestCase):
         cfg = make_cfg(tempfile.gettempdir(), telegram_bot_token="123:SECRET", telegram_chat_id="42", notify_desktop=True)
         current = api.appointment_details(booked_appointment())
         with patch.object(notify, "send_telegram", return_value=True) as tg, \
-                patch.object(notify, "desktop_notify") as toast, \
+                patch.object(notify, "desktop_notify", return_value=True) as toast, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            notify.notify_new_slots(cfg, [available_slot("20300201", "08:30")], current, ["VISITA CARDIOLOGICA"])
+            console, delivered = notify.notify_new_slots(
+                cfg, [available_slot("20300201", "08:30")], current, ["VISITA CARDIOLOGICA"]
+            )
+        self.assertTrue(delivered)
+        self.assertIn("Posto libero in anticipo!", console)
         self.assertIn("Posto libero in anticipo!", out.getvalue())
         args, _ = tg.call_args
-        self.assertIn("🟢 CUP — anticipo trovato", args[1])
-        self.assertIn(
-            "Anticipabili (1):\n• 01/02/2030 08:30 — AMBULATORIO DI PROVA, Prato (PO)", args[1]
-        )
+        tg_text = args[1]
+        self.assertIn("CUP Toscana: posto libero in anticipo!", tg_text)
+        self.assertIn("VISITA CARDIOLOGICA", tg_text)
+        self.assertIn("01/02/2030", tg_text)
+        self.assertIn("08:30", tg_text)
+        self.assertIn("AMBULATORIO DI PROVA", tg_text)
+        self.assertIn("VIA PROVA 2, Prato (PO)", tg_text)
+        self.assertIn("0574 000000", tg_text)
+        self.assertIn("Spostamento prenotazione", tg_text)
         self.assertIn("inline_keyboard", args[2])
         toast.assert_called_once()
         self.assertIn("01/02/2030 08:30", toast.call_args[0][0])
+
+    def test_notify_new_slots_reports_all_channels_failed(self):
+        cfg = make_cfg(
+            tempfile.gettempdir(),
+            telegram_bot_token="123:SECRET",
+            telegram_chat_id="42",
+            github_token="ghs_SECRET",
+            github_repository="me/repo",
+        )
+        current = api.appointment_details(booked_appointment())
+        with patch.object(notify, "send_telegram", return_value=False), \
+                patch.object(notify, "create_github_issue", return_value=False), \
+                patch.object(notify, "desktop_notify", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            _, delivered = notify.notify_new_slots(
+                cfg, [available_slot("20300201", "08:30")], current, []
+            )
+        self.assertFalse(delivered)
+
+    def test_github_issue_creation_can_be_disabled(self):
+        cfg = make_cfg(
+            tempfile.gettempdir(),
+            github_token="ghs_SECRET",
+            github_repository="me/repo",
+            create_github_issues=False,
+        )
+        current = api.appointment_details(booked_appointment())
+        with patch.object(notify, "create_github_issue") as gh, \
+                patch.object(notify, "desktop_notify", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, delivered = notify.notify_new_slots(
+                cfg, [available_slot("20300201", "08:30")], current, []
+            )
+        gh.assert_not_called()
+        self.assertFalse(delivered)
+        with patch.object(notify, "create_github_issue") as gh, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(notify.notify_test(cfg))
+        gh.assert_not_called()
+        self.assertIn("creazione issue disattivata", out.getvalue())
+
+    def test_notify_error_once_uses_generic_retry(self):
+        cfg = make_cfg(tempfile.gettempdir(), telegram_bot_token="t", telegram_chat_id="c")
+        with patch.object(notify, "send_telegram") as tg, contextlib.redirect_stderr(io.StringIO()):
+            notify.notify_error(cfg, "guasto")
+            text_once = tg.call_args[0][1]
+            notify.notify_error(cfg, "guasto", 30)
+            text_loop = tg.call_args[0][1]
+        self.assertIn("al prossimo controllo", text_once)
+        self.assertNotIn("30 minuti", text_once)
+        self.assertIn("30 minuti", text_loop)
 
     def test_github_issue_format_and_creation(self):
         details = [
@@ -1013,7 +1239,10 @@ class NotifyFormatTests(unittest.TestCase):
         current = api.appointment_details(booked_appointment())
         with patch.object(notify, "create_github_issue", return_value=True) as gh, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            notify.notify_new_slots(cfg, [available_slot("20300201", "08:30")], current, ["VISITA CARDIOLOGICA"])
+            _, delivered = notify.notify_new_slots(
+                cfg, [available_slot("20300201", "08:30")], current, ["VISITA CARDIOLOGICA"]
+            )
+        self.assertTrue(delivered)
         gh.assert_called_once()
         self.assertEqual(gh.call_args[0][0], cfg)
         self.assertIn("01/02/2030", gh.call_args[0][1])

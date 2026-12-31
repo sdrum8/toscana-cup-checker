@@ -2,12 +2,14 @@
 .env
 notified.json
 notified.json.tmp
+events.jsonl
 cup-checker.log
 log*.txt
 
 # Lo stato usato da GitHub Actions e' versionato (solo date/orari/strutture,
 # nessun dato personale); quello locale nella root resta ignorato.
 !state/notified.json
+!state/events.jsonl
 
 # Python
 .venv/

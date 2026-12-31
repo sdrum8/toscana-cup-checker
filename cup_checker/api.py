@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from datetime import datetime
+from cup_checker.timeutil import rome_now
 
 try:
     from compression import zstd  # Python 3.14+
@@ -74,12 +74,6 @@ def redact(text: str, secrets=()) -> str:
             values.append(value)
     for value in sorted(set(values), key=len, reverse=True):
         text = re.sub(re.escape(value), "***", text, flags=re.IGNORECASE)
-        upper = value.upper()
-        if upper != value:
-            text = re.sub(re.escape(upper), "***", text)
-        lower = value.lower()
-        if lower != value:
-            text = re.sub(re.escape(lower), "***", text)
     return text
 
 
@@ -125,13 +119,12 @@ def _error_detail(raw: bytes, encoding, secrets=()) -> str:
     return redact("; ".join(parts), secrets)
 
 
-def http_json(url: str, payload=None, headers=None, timeout: int = 60, secrets=()):
+def http_json(url: str, payload=None, headers=None, timeout: int = 20, secrets=()):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", **(headers or {})},
-    )
+    request_headers = dict(headers or {})
+    if data is not None:
+        request_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=request_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
@@ -236,7 +229,7 @@ def find_active_booking(prescriptions, today: str | None = None):
     Ritorna ((prescrizione, appuntamento), numero_di_appuntamenti_attivi).
     Se ce n'e' piu' di uno sceglie il primo in ordine di data/ora.
     """
-    today = today or datetime.now().strftime("%Y%m%d")
+    today = today or rome_now().strftime("%Y%m%d")
     candidates = []
     for prescription in prescriptions:
         appts = _as_list(
@@ -393,6 +386,7 @@ def search_all_areas(cfg, prescription, max_levels: int = 2) -> dict:
         seen.add(key)
         extensions += 1
         page = search_availability_page(cfg, working, level=level)
+        update_prescription_ids(working, page["appointments"])
         if page["area"]:
             areas.append(page["area"])
         appointments.extend(page["appointments"])

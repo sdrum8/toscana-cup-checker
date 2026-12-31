@@ -72,8 +72,11 @@ spostamento (il portale mostra i posti liberi e fa partire il timer di riserva).
    - `EARLIEST_DATE`: data `YYYYMMDD`; ignora i posti precedenti a questa data.
    - `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`: notifica su Telegram (servono entrambi).
    - `NOTIFY_EVERY_CHECK`: `1` manda un breve messaggio Telegram ad ogni controllo, anche senza
-     novità (default `0`; su GitHub Actions è attivo di default).
+     novità (default `0`, anche su GitHub Actions).
+   - `CREATE_GITHUB_ISSUES`: `0` per non aprire issue GitHub quando si libera un posto (default
+     `1`; utile se il repo è pubblico e vuoi i dettagli solo su Telegram).
    - `NOTIFY_DESKTOP`: `1`/`0` per il toast di Windows (default `1` su Windows).
+   - `EVENTS_FILE`: file JSONL dove annotare solo i posti comparsi/spariti (default `events.jsonl`).
 
 3. Salva il file. **Non condividere `.env`** e non committarlo: è già in `.gitignore`. Lo script
    non stampa mai codice fiscale, tessera, NRE o token (li oscura con `***` anche nei messaggi
@@ -100,8 +103,9 @@ Dalla cartella del progetto:
 | `python -m unittest discover -s tests -t .` | Test automatici con dati finti e portale finto locale. |
 
 Log e stato restano nella cartella del progetto: `cup-checker.log` (righe con data/ora e
-struttura, senza dati identificativi) e `notified.json` (posti già notificati, per non ripetere
-lo stesso avviso). Entrambi sono in `.gitignore`.
+struttura, senza dati identificativi), `notified.json` (posti già notificati con timestamp, per
+non ripetere lo stesso avviso; scadono dopo 18 ore) e `events.jsonl` (solo cambi di stato
+comparsi/spariti). Sono tutti in `.gitignore`.
 
 Output tipico:
 
@@ -128,12 +132,16 @@ Se Python non è quello dello Store, usa il percorso di `pythonw.exe` restituito
 
 ## Esecuzione su GitHub Actions (gratis, anche a PC spento)
 
-Il workflow `.github/workflows/cup-check.yml` esegue `python main.py --once` **ogni 30 minuti** su
-un runner GitHub. Quando trova un posto in anticipo apre una **issue** nel repo (GitHub ti manda
-email/notifica) e, se configurato, invia anche il messaggio Telegram. Se il controllo fallisce
-(portale giù, ricetta scaduta, ecc.) il workflow fallisce e GitHub manda l'email di errore. I posti
-già notificati sono salvati in `state/notified.json`, che il workflow aggiorna nel repo (contiene
-solo data/ora/struttura, nessun dato personale).
+Il workflow `.github/workflows/cup-check.yml` esegue `python main.py --once` su un runner GitHub
+con timeout di 3 minuti. **Non ha uno scheduler interno**: si avvia con `workflow_dispatch`, ad
+esempio chiamato dall'esterno con cron-job.org a fasce orarie (anche ogni 5 minuti al mattino). Al
+massimo una run alla volta (`concurrency`). Quando trova un posto in anticipo invia il messaggio
+Telegram e, se `CREATE_GITHUB_ISSUES` è attivo, apre anche una **issue** nel repo. Se il controllo
+fallisce il workflow fallisce e l'ultimo errore viene salvato nello stato per non ripetere lo
+stesso avviso Telegram a ogni giro. I posti già notificati sono salvati con timestamp in
+`state/notified.json` (scadenza 18 ore) e i cambi di stato in `state/events.jsonl`; il workflow
+li aggiorna nel repo solo quando cambiano (contengono solo date/orari/struttura, nessun dato
+personale).
 
 ### 1. Carica il progetto su un repository privato
 
@@ -164,6 +172,8 @@ GitHub → repo → **Settings → Secrets and variables → Actions**:
 - tab **Variables** (opzionali):
   - `EARLIEST_DATE` (`YYYYMMDD`)
   - `EXTEND_AREA_LEVELS` (default `2`)
+  - `NOTIFY_EVERY_CHECK` (default `0`; `1` per un feedback Telegram ad ogni controllo)
+  - `CREATE_GITHUB_ISSUES` (default `1`; `0` per disattivare le issue e tenere i dettagli solo su Telegram)
 
 I valori sono gli stessi del tuo `.env` locale: non incollarli in chat, issue o commit.
 
@@ -176,9 +186,10 @@ permissions** → *Save*. Serve al workflow per salvare `state/notified.json` e 
 
 Repo → tab **Actions** → workflow **CUP Toscana Checker** → **Run workflow**.
 
-Il primo run scrive nel log `nessun posto disponibile ...` (oppure notifica). Da lì in poi parte da
-solo ogni 30 minuti (`cron: "*/30 * * * *"`). Per cambiare frequenza modifica la riga `cron:` nel
-workflow (GitHub accetta minimo ogni 5 minuti; sotto i 30 minuti non è consigliato per il portale).
+Il primo run scrive nel log `nessun posto disponibile ...` (oppure notifica). Il workflow non ha
+una schedulazione interna: per i controlli automatici esterni chiama `workflow_dispatch` (ad
+esempio da cron-job.org, con token GitHub e fascia oraria desiderata). La frequenza minima
+consigliata resta cauta per non caricare troppo il portale.
 
 Per un **test di feedback** delle notifiche senza aspettare un posto libero: **Actions → CUP
 Toscana Checker → Run workflow → spunta "Solo test notifiche (Telegram + issue GitHub)" → Run
@@ -188,19 +199,22 @@ Toscana", i canali funzionano; se qualcosa non va il run diventa rosso e nel log
 
 ### Limiti di GitHub Actions
 
-- **Feedback ad ogni controllo**: su Actions `NOTIFY_EVERY_CHECK` è attivo di default, quindi ogni
-  30 minuti ricevi su Telegram un messaggio breve tipo `Nessun posto disponibile al momento.
-  Appuntamento attuale: ...; aree controllate: 3.` (se non ci sono novità). Quando si libera un
-  posto arriva l'avviso completo al posto del messaggio di stato. Per disattivare il feedback
-  imposta la Variable `NOTIFY_EVERY_CHECK` a `0`.
-- Il cron di GitHub può partire con qualche minuto di ritardo: irrilevante per questo uso.
-- I workflow schedulati girano solo sul branch di default (`main`) e vanno tenuti abilitati: dopo
-  60 giorni senza attività sul repo GitHub può disattivarli (si riattivano dalla tab Actions).
-- Piano Free: circa 1440 minuti/mese (1 minuto per run arrotondato per eccesso × 48 run al giorno),
-  entro i 2000 minuti gratuiti dei repo privati.
-- Senza Telegram le notifiche arrivano come **issue GitHub** + email di GitHub (controlla le
-  impostazioni email/notifiche del tuo account). Non usare il loop locale `run.bat` insieme ad
-  Actions, oppure tieni conto che potresti ricevere avvisi doppi.
+- **Feedback ad ogni controllo**: su Actions `NOTIFY_EVERY_CHECK` è disattivato di default; metti
+  la Variable a `1` se vuoi ricevere un messaggio Telegram breve ad ogni controllo, anche senza
+  novità. Quando si libera un posto arriva comunque subito l'avviso completo (prestazione,
+  indirizzo e telefono).
+- **Issue GitHub opzionali**: imposta `CREATE_GITHUB_ISSUES=0` se vuoi che i dettagli del posto
+  restino solo su Telegram (nessuna issue nel repo).
+- **Errori ripetuti**: se il portale è in manutenzione, lo stesso errore viene notificato una sola
+  volta e lo stato si ripulisce al primo controllo riuscito.
+- **Nessun cron interno**: il workflow parte solo con `workflow_dispatch`; la schedulazione
+  esterna (cron-job.org o simile) va configurata lì. I workflow su GitHub restano sul branch di
+  default (`main`).
+- **Minuti Actions**: con molte run al giorno controlla il consumo su repo privati; su repo
+  pubblico i runner standard sono gratuiti.
+- Senza Telegram le notifiche arrivano come **issue GitHub** + email di GitHub (se
+  `CREATE_GITHUB_ISSUES` è attivo). Non usare il loop locale `run.bat` insieme ad Actions, oppure
+  tieni conto che potresti ricevere avvisi doppi.
 
 ## Come funziona (dettagli tecnici)
 
@@ -246,7 +260,9 @@ Stesse chiamate del frontend del portale (Angular), base:
    doppioni scartati per chiave `data|ora|idUnita`.
 4. Tra i posti restituiti si tengono solo quelli con data/ora **precedenti** all'appuntamento
    attuale (e non prima di `EARLIEST_DATE`, se impostata). Quelli già notificati sono in
-   `notified.json` e non vengono ripetuti.
+   `notified.json` come `{chiave_slot: timestamp}` e non vengono ripetuti finché non scadono
+   (18 ore), così se lo stesso posto sparisce e ricompare dopo qualche giorno viene risegnalato.
+   Lo stato viene salvato solo se almeno una notifica è andata a buon fine.
 5. Notifica: console + log, Telegram (se configurato), toast desktop.
 
 Nessuna di queste chiamate richiede il captcha né cookie di sessione: il reCAPTCHA del portale

@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 
 from cup_checker import api, notify, state
 from cup_checker.config import ConfigError, load_config, load_env
+from cup_checker.timeutil import rome_now
 
 # Il portale pubblica nuove date intorno a mezzanotte: due controlli extra a queste ore locali.
 NIGHT_CHECKS = ((0, 10), (0, 45))
@@ -32,7 +33,7 @@ def _append_log(cfg, line: str) -> None:
 
 
 def _info(cfg, message: str, error: bool = False) -> None:
-    line = f"[{datetime.now().isoformat(timespec='seconds')}] {message}"
+    line = f"[{rome_now().isoformat(timespec='seconds')}] {message}"
     print(line, file=sys.stderr if error else sys.stdout, flush=True)
     _append_log(cfg, line)
 
@@ -44,6 +45,40 @@ def _safe_error(cfg, exc: Exception) -> str:
          cfg.telegram_bot_token, cfg.telegram_chat_id,
          cfg.github_token, cfg.github_repository),
     )
+
+
+def _record_slot_events(cfg, appointments) -> None:
+    if not cfg.events_file:
+        return
+    slots = {}
+    for appt in appointments:
+        details = api.appointment_details(appt)
+        slots[api.slot_key(appt)] = {"date": details["date_iso"], "time": details["time"]}
+    try:
+        state.record_slot_events(cfg.events_file, slots)
+    except OSError as exc:
+        _info(cfg, f"log eventi non scrivibile: {exc}", error=True)
+
+
+def _report_error(cfg, text: str, retry_minutes: int | None, last_error: str | None) -> None:
+    stamp = rome_now().isoformat(timespec="seconds")
+    if text == last_error:
+        print(f"[{stamp}] error (repeated): {text}", file=sys.stderr, flush=True)
+        _append_log(cfg, f"[{stamp}] error (repeated): {text}")
+        return
+    notify.notify_error(cfg, text, retry_minutes)
+    _append_log(cfg, f"[{stamp}] error: {text}")
+    try:
+        state.save_last_error(cfg.state_file, text)
+    except OSError as exc:
+        print(f"stato non scrivibile: {exc}", file=sys.stderr, flush=True)
+
+
+def _clear_last_error(cfg) -> None:
+    try:
+        state.clear_last_error(cfg.state_file)
+    except OSError as exc:
+        print(f"stato non scrivibile: {exc}", file=sys.stderr, flush=True)
 
 
 def check_once(cfg):
@@ -65,6 +100,7 @@ def check_once(cfg):
     earlier = api.filter_earlier(available, current, cfg.earliest_date)
     services = api.prescription_services(prescription)
     report = dict(current=current_details, available=available, earlier=earlier)
+    _record_slot_events(cfg, earlier)
     more = (
         f"; altri livelli di ricerca disponibili (alza EXTEND_AREA_LEVELS, ora {cfg.extend_area_levels})"
         if result["next_level"] is not None
@@ -99,10 +135,20 @@ def check_once(cfg):
             notify.send_status(cfg, notify.format_status_report(**report))
         return []
 
-    plain = notify.notify_new_slots(cfg, new_slots, current_details, services, report=report)
+    plain, delivered = notify.notify_new_slots(cfg, new_slots, current_details, services, report=report)
+    if not delivered:
+        _append_log(
+            cfg,
+            f"[{rome_now().isoformat(timespec='seconds')}] notifica non riuscita: "
+            f"stato non aggiornato per {len(new_slots)} nuovo/i posto/i in anticipo",
+        )
+        if plain:
+            _append_log(cfg, plain)
+        return []
+
     _append_log(
         cfg,
-        f"[{datetime.now().isoformat(timespec='seconds')}] notificati {len(new_slots)} nuovi posti in anticipo",
+        f"[{rome_now().isoformat(timespec='seconds')}] notificati {len(new_slots)} nuovi posti in anticipo",
     )
     if plain:
         _append_log(cfg, plain)
@@ -143,39 +189,36 @@ def main(argv=None) -> int:
         return 0 if notify.notify_test(cfg) else 1
 
     if "--once" in args:
+        last_error = state.load_last_error(cfg.state_file)
         try:
             check_once(cfg)
+            _clear_last_error(cfg)
             return 0
         except Exception as exc:
             text = _safe_error(cfg, exc)
-            notify.notify_error(cfg, text, round(cfg.check_interval / 60))
-            _append_log(cfg, f"[{datetime.now().isoformat(timespec='seconds')}] error: {text}")
+            _report_error(cfg, text, None, last_error)
             return 1
 
     _info(
         cfg,
         f"avvio controllo periodico (ogni ~{cfg.check_interval} s, jitter ±20%, controlli notturni extra)",
     )
-    last_error = None
+    last_error = state.load_last_error(cfg.state_file)
     while True:
         try:
             check_once(cfg)
+            if last_error is not None:
+                _clear_last_error(cfg)
             last_error = None
         except KeyboardInterrupt:
             _info(cfg, "interrotto dall'utente")
             return 0
         except Exception as exc:  # errori di rete/API: si riprova al giro successivo
             text = _safe_error(cfg, exc)
-            stamp = datetime.now().isoformat(timespec="seconds")
-            if text == last_error:
-                print(f"[{stamp}] error (repeated): {text}", file=sys.stderr, flush=True)
-                _append_log(cfg, f"[{stamp}] error (repeated): {text}")
-            else:
-                notify.notify_error(cfg, text, round(cfg.check_interval / 60))
-                _append_log(cfg, f"[{stamp}] error: {text}")
+            _report_error(cfg, text, round(cfg.check_interval / 60), last_error)
             last_error = text
         try:
-            time.sleep(next_sleep(datetime.now(), cfg.check_interval))
+            time.sleep(next_sleep(rome_now(), cfg.check_interval))
         except KeyboardInterrupt:
             _info(cfg, "interrotto dall'utente")
             return 0

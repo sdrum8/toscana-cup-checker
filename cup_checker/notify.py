@@ -8,9 +8,10 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from cup_checker.api import appointment_details, http_json, redact, slot_key
+from cup_checker.timeutil import rome_local as _rome_local
 
 BOOKING_URL = "https://prenota.sanita.toscana.it/"
 MAX_LISTED = 10  # tiene i messaggi Telegram sotto il limite di 4096 caratteri
@@ -27,9 +28,9 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powersh
 """
 
 
-def desktop_notify(message: str, enabled: bool) -> None:
+def desktop_notify(message: str, enabled: bool) -> bool:
     if not enabled:
-        return
+        return False
     try:
         if sys.platform == "darwin":
             subprocess.run(
@@ -42,7 +43,8 @@ def desktop_notify(message: str, enabled: bool) -> None:
                 capture_output=True,
                 timeout=30,
             )
-        elif sys.platform == "win32":
+            return True
+        if sys.platform == "win32":
             subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TOAST],
                 env={**os.environ, "CUP_MESSAGE": message},
@@ -50,15 +52,18 @@ def desktop_notify(message: str, enabled: bool) -> None:
                 capture_output=True,
                 timeout=30,
             )
-        elif shutil.which("notify-send"):
-            subprocess.run(
+            return True
+        if shutil.which("notify-send"):
+            result = subprocess.run(
                 ["notify-send", "-u", "critical", "CUP Toscana", message],
                 check=False,
                 capture_output=True,
                 timeout=30,
             )
+            return result.returncode == 0
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"notifica desktop non riuscita: {exc}", file=sys.stderr, flush=True)
+    return False
 
 
 def send_telegram(cfg, text_html: str, reply_markup=None) -> bool:
@@ -196,7 +201,8 @@ def format_telegram_slots(details, hidden: int, current, services=()) -> str:
     return "\n".join(lines)
 
 
-def notify_new_slots(cfg, appointments, current: dict, services=(), report=None) -> str:
+def notify_new_slots(cfg, appointments, current: dict, services=(), report=None) -> tuple[str, bool]:
+    """Invia le notifiche e ritorna (testo_console, almeno_un_canale_riuscito)."""
     details = [appointment_details(a) for a in appointments]
     details.sort(key=lambda d: (d["date_iso"], d["time"], d["facility"]))
     shown, hidden = details[:MAX_LISTED], max(0, len(details) - MAX_LISTED)
@@ -204,46 +210,33 @@ def notify_new_slots(cfg, appointments, current: dict, services=(), report=None)
     console_text = format_console_slots(shown, current, services)
     print(console_text, flush=True)
 
-    if report is None:
-        report = {"current": current, "available": appointments, "earlier": appointments}
-    tg_text = html.escape(format_status_report(**report))
-    markup = {"inline_keyboard": [[{"text": "📅 Apri il portale CUP", "url": BOOKING_URL}]]}
-    send_telegram(cfg, tg_text, markup)
+    telegram_sent = False
+    if cfg.telegram_bot_token and cfg.telegram_chat_id:
+        tg_text = format_telegram_slots(shown, hidden, current, services)
+        markup = {"inline_keyboard": [[{"text": "📅 Apri il portale CUP", "url": BOOKING_URL}]]}
+        telegram_sent = send_telegram(cfg, tg_text, markup)
 
     first = shown[0]
     toast = (
         f"Posto libero in anticipo: {first['date']} {first['time']}"
         + (f" - {first['facility']}" if first["facility"] else "")
     )
-    desktop_notify(toast, cfg.notify_desktop)
+    desktop_sent = bool(desktop_notify(toast, cfg.notify_desktop))
 
-    if cfg.github_token and cfg.github_repository:
+    github_created = False
+    if cfg.create_github_issues and cfg.github_token and cfg.github_repository:
         title, body = format_github_issue(shown, hidden, current, services)
         if create_github_issue(cfg, title, body):
+            github_created = True
             print("GitHub: issue di notifica creata", flush=True)
-    return console_text
+
+    return console_text, bool(telegram_sent or desktop_sent or github_created)
 
 
 def _sorted_details(appointments) -> list[dict]:
     details = [appointment_details(a) for a in appointments or []]
     details.sort(key=lambda d: (d["date_iso"], d["time"], d["facility"]))
     return details
-
-
-def _last_sunday(year: int, month: int) -> datetime:
-    last = datetime(year, month + 1, 1) - timedelta(days=1) if month < 12 else datetime(year, 12, 31)
-    return last - timedelta(days=(last.weekday() + 1) % 7)
-
-
-def _rome_local(dt: datetime) -> datetime:
-    """Converte un datetime con fuso in ora italiana (CET/CEST), senza dipendenze esterne."""
-    if dt.tzinfo is None:
-        return dt
-    utc = dt.astimezone(timezone.utc).replace(tzinfo=None)
-    start = _last_sunday(utc.year, 3).replace(hour=1)
-    end = _last_sunday(utc.year, 10).replace(hour=1)
-    offset = timedelta(hours=2) if start <= utc < end else timedelta(hours=1)
-    return utc + offset
 
 
 def _slot_place(d: dict) -> str:
@@ -314,17 +307,22 @@ def send_status(cfg, message: str) -> bool:
     return send_telegram(cfg, html.escape(message))
 
 
-def notify_error(cfg, message: str, retry_minutes: int) -> None:
+def notify_error(cfg, message: str, retry_minutes: int | None = None) -> None:
     text = redact(str(message))[:500]
     print(f"error: {text}", file=sys.stderr, flush=True)
     if cfg.telegram_bot_token and cfg.telegram_chat_id:
+        retry = (
+            f"🔁 <i>Nuovo tentativo tra circa {retry_minutes} minuti.</i>"
+            if retry_minutes
+            else "🔁 <i>Nuovo tentativo al prossimo controllo.</i>"
+        )
         tg = "\n".join(
             [
                 "⚠️ <b>CUP Toscana: errore durante il controllo</b>",
                 "",
                 f"<code>{html.escape(text)}</code>",
                 "",
-                f"🔁 <i>Nuovo tentativo tra circa {retry_minutes} minuti.</i>",
+                retry,
             ]
         )
         send_telegram(cfg, tg)
@@ -351,7 +349,9 @@ def notify_test(cfg) -> bool:
         )
     else:
         print("Notifica desktop: disattivata", flush=True)
-    if cfg.github_token and cfg.github_repository:
+    if not cfg.create_github_issues:
+        print("GitHub: creazione issue disattivata", flush=True)
+    elif cfg.github_token and cfg.github_repository:
         created = create_github_issue(
             cfg,
             "Test notifiche CUP Toscana",
